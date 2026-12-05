@@ -41,6 +41,7 @@ jobs:
 
           # 2) the program
           Copy-Item "$root\desktop\*.py" $out
+          Copy-Item "$root\desktop\tv_setups" "$out\tv_setups" -Recurse
           Copy-Item "$root\desktop\portable\*" $out
           Copy-Item "$root\desktop\requirements.txt" $out
           foreach ($d in 'input_movies','exported_clips','projects') { New-Item -ItemType Directory -Force "$out\$d" | Out-Null }

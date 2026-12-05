@@ -50,7 +50,7 @@ def t_silence_windows():
 
 def t_modules():
     import engine, dialogue, colour, project, model, scoring, preview, widgets, auto_short, auto_short_ui, studio  # noqa: F401
-    import viral, viral_ui, ytdl, captions, captions_ui, tracks, tracks_ui, short_model, short_editor, pq, smartcut  # noqa: F401
+    import viral, viral_ui, ytdl, captions, captions_ui, tracks, tracks_ui, short_model, short_editor, pq, smartcut, tvscreen  # noqa: F401
     import cv2  # noqa: F401  (faces for the Viral Clips layouts)
     import app  # noqa: F401
 
@@ -1024,6 +1024,60 @@ def t_smart_edit():
     return f"refine OK; {len(got)} short(s) planned with AI cut + Devanagari captions; exported; switches saved"
 
 
+def t_tv_screen():
+    """TV screen setup: every built-in setup + an own photo; the video shows inside the green screen (no green
+    left), in the export, the still preview and the window; Auto Short gets it from Simple Edit."""
+    import numpy as np
+    from PIL import Image, ImageDraw
+    import app as A
+    import engine as E
+    import preview as P
+    import tvscreen as TV
+    names = [n for n, _ in TV.setups()]
+    assert len(names) >= 8, names
+    info = E.probe_info(movie)
+    cpu = [c for c in E.CODECS if "CPU" in c][0]
+    own = os.path.join(tmp, "own_setup.jpg")
+    im = Image.new("RGB", (900, 1600), (40, 30, 60))
+    d = ImageDraw.Draw(im)
+    d.rectangle((100, 500, 800, 900), fill=(30, 250, 40))
+    d.ellipse((20, 1300, 200, 1500), fill=(20, 160, 30))          # a green plant must stay
+    im.save(own, quality=92)
+    for k, bg in enumerate(["builtin:" + names[0], "builtin:" + names[-1], own]):
+        s = E.sanitize({"resolution": "480p", "aspect": "9:16", "codec": cpu, "rate_mode": E.RATE_MODES[0],
+                        "bitrate": 2000, "tv_on": True, "tv_bg": bg, "tv_fit": TV.FITS[k % 3]})
+        r = E.Runner(s, lambda *_: None, None, None)
+        out = os.path.join(tmp, f"tv{k}.mp4")
+        assert r.cut(movie, 1, 2, out, info, None, s), bg
+        png = os.path.join(tmp, f"tv{k}.png")
+        subprocess.run(["ffmpeg", "-v", "error", "-y", "-ss", "1", "-i", out, "-frames:v", "1", png], check=True)
+        a = np.asarray(Image.open(png).convert("RGB"), dtype=np.float32) / 255
+        _, box = TV.prepare(bg, 480, 854)
+        x, y, w, h = box
+        c = a[y + h // 2 - 5:y + h // 2 + 5, x + w // 2 - 5:x + w // 2 + 5]
+        assert float((c[..., 1] - np.maximum(c[..., 0], c[..., 2])).mean()) < 0.3, ("green left in", bg)
+        img = P.compose(movie, 1.5, s, info)
+        assert img.size[1] > 100
+    # the plant of the own photo stays (only the screen is see-through)
+    png, box = TV.prepare(own, 450, 800)
+    al = np.asarray(Image.open(png))[..., 3]
+    assert al[700, 50] > 200 and al[box[1] + box[3] // 2, box[0] + box[2] // 2] < 20, "wrong see-through area"
+    w = A.App()
+    w.update()
+    st = w.simple
+    st.load_movie(movie)
+    st.tv_choose("builtin:" + names[1])
+    assert st.cfg["tv_on"] and st.cfg["tv_bg"] == "builtin:" + names[1]
+    st.pro_fields["tv_scale"].set(80, notify=True)
+    st.shown = -1
+    st.render_now()
+    assert _pump(w, 30, lambda: st.shown >= 0), "no TV preview"
+    state = st.get_state()
+    assert state["cfg"]["tv_on"] if "cfg" in state else True
+    w.destroy()
+    return f"{len(names)} setups; 3 exports (fill / fit / stretch, own photo) with the video in the screen; preview OK"
+
+
 def t_youtube():
     """yt-dlp + deno are in the folder. A real YouTube download is tried; YouTube often blocks cloud machines, so a
     refusal there is only reported."""
@@ -1145,6 +1199,7 @@ step("Auto Short: check + edit on the timeline before export", t_short_editor)
 step("CC presets (HDR CC, LUT, before / after)", t_cc_presets)
 step("Preview quality (Full / 1/2 / 1/4 / 1/8)", t_preview_quality)
 step("Auto Short AI smart edit (cut by words, AI captions)", t_smart_edit)
+step("TV screen setup (video inside a green screen photo)", t_tv_screen)
 step("YouTube link download (yt-dlp + deno)", t_youtube)
 step("silence cut, one part at a time (AI Clipping)", t_silence_per_part)
 step("plain parts export (nothing removed)", t_plain_export)

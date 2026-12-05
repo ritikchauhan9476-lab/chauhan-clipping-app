@@ -82,7 +82,8 @@ DEFAULTS = dict(
     speed=1.0, vfade_in=0.0, vfade_out=0.0, fx_bw=False, fx_sepia=False, fx_blur=0.0, fx_denoise=False,
     fx_stab=False,
     bg_color="#1E1E1E", blur_amount=25, fit_scale=100.0, fit_y=50.0,   # background of the final frame
-    lut_path="", lut_mix=1.0,                                           # a .cube LUT (CC presets) + its strength
+    lut_path="", lut_mix=1.0,
+    tv_on=False, tv_bg="builtin:Neon gaming room", tv_fit="Fill the screen", tv_scale=100.0, tv_x=0.0, tv_y=0.0,                                           # a .cube LUT (CC presets) + its strength
     **CL.NEW_DEFAULTS,                                                  # tint, exposure, shadows, ... (colour.py)
     # chroma key
     chroma_on=False, chroma_color="#00FF00", chroma_sim=0.15, chroma_blend=0.10,
@@ -1114,8 +1115,17 @@ def build_command(movie, start, dur, out, s, info, crop=None, codec=None, previe
         return t_abs - start
 
     layout = s.get("_layout") or {}
+    import tvscreen as TV
     if layout.get("mode") in ("speaker", "facecam", "interview"):
         OW, OH = layout_filters(layout, s, sw, sh, fl, st, add, newlab, clip_t, dur)
+    elif TV.active(s):
+        # TV screen setup: the (cropped) video plays inside the green screen of the setup picture
+        cx, cy, cw, ch = source_crop_box(s, sw, sh)
+        if (cw, ch) != (sw, sh):
+            add(f"crop={cw}:{ch}:{cx}:{cy},setsar=1")
+        sw, sh = cw, ch
+        OW, OH = out_size(s, sw, sh)
+        st["cur"] = TV.filters(s, OW, OH, st["cur"], newlab, add_input, fl, sw, sh)
     else:
         # 1) IMPORTED MOVIE crop: ratio, zoom and position (this is the picture you see inside the frame)
         cx, cy, cw, ch = source_crop_box(s, sw, sh)

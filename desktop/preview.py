@@ -335,7 +335,11 @@ def compose(movie, t, s, info, short=SHORT):
     src = effects_img(apply_color(src, s), s)
     src = source_crop_img(src, s)
     W, H = out_size(s, *src.size, short=short)
-    canvas = CL.apply_finish(fit(src, W, H, s), s).convert("RGBA")
+    import tvscreen as TV
+    if TV.active(s):
+        canvas = CL.apply_finish(TV.compose_img(src, s, W, H), s).convert("RGBA")
+    else:
+        canvas = CL.apply_finish(fit(src, W, H, s), s).convert("RGBA")
     for ov in sorted(s["overlays"], key=_layer):
         overlay_on(canvas, ov, t, s, W, H)
     for tx in sorted(s["texts"], key=_layer):

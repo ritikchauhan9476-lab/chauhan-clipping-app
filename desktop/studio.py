@@ -286,6 +286,7 @@ class Studio(CaptionsMixin, ctk.CTkFrame):
     def build_aspect(self, tab):
         f = self.scroll(tab)
         self.cfg_v = {}
+        self.build_tv(f)
         inner = ctk.CTkFrame(f, fg_color="transparent")
         inner.pack(fill="x")
         fm = Form(inner, self.cfg_v, self.cfg, self.sync_cfg_and_render)
@@ -413,6 +414,102 @@ class Studio(CaptionsMixin, ctk.CTkFrame):
         for key, nf in self.colour_fields.items():
             nf.set(0, notify=True)
         self.cc_last = None
+
+    # ---------------- TV screen setup (the video inside the green screen of a photo)
+    def build_tv(self, f):
+        import tvscreen as TV
+        ctk.CTkLabel(f, text="TV SCREEN SETUP (video inside a TV / monitor)", font=ctk.CTkFont(size=13, weight="bold"),
+                     text_color=NEON, anchor="w").pack(anchor="w", padx=8, pady=(10, 2))
+        self.tv_on = tk.BooleanVar(value=bool(self.cfg.get("tv_on")))
+        ctk.CTkSwitch(f, text="Play the video inside the TV screen", variable=self.tv_on, text_color=TEXT,
+                      command=lambda: self.set_cfg("tv_on", bool(self.tv_on.get()))).pack(anchor="w", padx=10, pady=2)
+        self.tv_grid = ctk.CTkFrame(f, fg_color="transparent")
+        self.tv_grid.pack(fill="x", padx=6, pady=2)
+        self.tv_thumbs = {}
+        self.tv_fill_grid()
+        row = ctk.CTkFrame(f, fg_color="transparent")
+        row.pack(fill="x", padx=6, pady=2)
+        ctk.CTkButton(row, text="Use my photo ...", width=130, command=self.tv_my_photo).pack(side="left")
+        self.tv_lbl = ctk.CTkLabel(row, text="", text_color=GREY, anchor="w", wraplength=200, justify="left")
+        self.tv_lbl.pack(side="left", padx=8)
+        r = ctk.CTkFrame(f, fg_color="transparent")
+        r.pack(fill="x", padx=6, pady=2)
+        ctk.CTkLabel(r, text="Video in the screen", text_color=TEXT, width=150, anchor="w").pack(side="left")
+        self.tv_fit_v = tk.StringVar(value=self.cfg.get("tv_fit") or TV.FITS[0])
+        ctk.CTkOptionMenu(r, values=list(TV.FITS), variable=self.tv_fit_v,
+                          command=lambda v: self.set_cfg("tv_fit", v)).pack(side="left", fill="x", expand=True)
+        for key, label, lo, hi, step in (("tv_scale", "Video size %", 40, 200, 1), ("tv_x", "Move left-right", -30, 30, 0.5),
+                                         ("tv_y", "Move up-down", -30, 30, 0.5)):
+            nf = NumField(f, label, lo, hi, step, float(self.cfg.get(key, 100.0 if key == "tv_scale" else 0.0)),
+                          "{:.1f}" if step < 1 else "{:.0f}", lambda v, k=key: self.set_cfg(k, v),
+                          default=100.0 if key == "tv_scale" else 0.0)
+            nf.pack(fill="x", padx=6, pady=2)
+            self.pro_fields[key] = nf
+        ctk.CTkLabel(f, text="Pick a setup (or your own photo with a GREEN screen in it). The green part is found by "
+                             "itself and the video plays in it; colour, crop, text, captions and effects all still "
+                             "work. 'Fill the screen' fills it fully, 'Whole video' shows all of the picture, size and "
+                             "move fine-tune it. Use 'Crop ratio of the movie' below to choose which part of the movie "
+                             "is shown. Works in Auto Short too (it uses Simple Edit's look).",
+                     text_color=GREY, wraplength=330, justify="left", anchor="w").pack(anchor="w", padx=8, pady=(2, 6))
+        self.tv_show()
+
+    def tv_fill_grid(self):
+        import tvscreen as TV
+        from PIL import Image, ImageTk
+        for w in self.tv_grid.winfo_children():
+            w.destroy()
+        items = TV.setups()
+        cur = self.cfg.get("tv_bg") or ""
+        for i, (name, path) in enumerate(items):
+            try:
+                if name not in self.tv_thumbs:
+                    im = Image.open(path)
+                    im.thumbnail((60, 106))
+                    self.tv_thumbs[name] = ctk.CTkImage(light_image=im, dark_image=im, size=im.size)
+                img = self.tv_thumbs[name]
+            except Exception:
+                img = None
+            sel = cur == "builtin:" + name
+            b = ctk.CTkButton(self.tv_grid, text=name, image=img, compound="top", width=76, height=140,
+                              font=ctk.CTkFont(size=10), fg_color=NEON if sel else QUIET, hover_color=QUIET_H,
+                              text_color="#000000" if sel else TEXT,
+                              command=lambda n=name: self.tv_choose("builtin:" + n))
+            b.grid(row=i // 4, column=i % 4, padx=2, pady=2, sticky="nsew")
+        for c in range(4):
+            self.tv_grid.grid_columnconfigure(c, weight=1)
+
+    def tv_choose(self, bg):
+        self.cfg["tv_bg"] = bg
+        if not self.cfg.get("tv_on"):
+            self.tv_on.set(True)
+            self.cfg["tv_on"] = True
+        self.tv_fill_grid()
+        self.tv_show()
+        self.schedule_render()
+
+    def tv_my_photo(self):
+        p = filedialog.askopenfilename(title="Photo with a green screen",
+                                       filetypes=[("Pictures", "*.jpg *.jpeg *.png *.webp *.bmp"), ("All files", "*.*")])
+        if not p:
+            return
+        import tvscreen as TV
+        try:
+            TV.prepare(p, 360, 640)
+        except Exception as e:
+            messagebox.showerror("TV screen", f"No green screen was found in this picture.\n\n{e}\n\nThe screen must "
+                                              "be clearly green (like a green-screen template).")
+            return
+        self.tv_choose(p)
+
+    def tv_show(self):
+        try:
+            bg = self.cfg.get("tv_bg") or ""
+            name = bg[8:] if bg.startswith("builtin:") else os.path.basename(bg)
+            self.tv_lbl.configure(text=("Setup: " + name) if bg else "")
+            self.tv_on.set(bool(self.cfg.get("tv_on")))
+            self.tv_fit_v.set(self.cfg.get("tv_fit") or "Fill the screen")
+        except Exception:
+            pass
 
     # ---------------- CC presets (HDR CC, teal & orange ...), LUTs, before / after
     def build_cc_presets(self, f):
@@ -2580,6 +2677,11 @@ class Studio(CaptionsMixin, ctk.CTkFrame):
         self.cfg.clear()                       # after the variables: their callbacks also write into self.cfg
         self.cfg.update(cfg)
         self.show_lut()
+        try:
+            self.tv_fill_grid()
+            self.tv_show()
+        except Exception:
+            pass
 
     def _restore_items(self, st):
         self.items = copy.deepcopy(st.get("items") or [])
