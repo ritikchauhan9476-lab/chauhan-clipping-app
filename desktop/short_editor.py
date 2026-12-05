@@ -97,6 +97,10 @@ class ShortEditor(ctk.CTkToplevel):
         self.sel_lbl.pack(anchor="w", padx=10, pady=(6, 4))
         for text, cmd, kw in (("Split at playhead  (S)", self.do_split, {}),
                               ("Delete piece  (Del)", self.do_delete, dict(fg_color=DANGER, hover_color=DANGER_H)),
+                              ("Cut start to playhead  (Q)", lambda: self.do_trim("l"),
+                               dict(fg_color=QUIET, hover_color=QUIET_H)),
+                              ("Cut end from playhead  (W)", lambda: self.do_trim("r"),
+                               dict(fg_color=QUIET, hover_color=QUIET_H)),
                               ("+ Add a new part from the movie", self.do_add_dialog, {}),
                               ("Add the chosen movie part at playhead", self.do_add_chosen, {}),
                               ("Bring back the chosen cut part (in place)", self.do_bring_back,
@@ -122,6 +126,8 @@ class ShortEditor(ctk.CTkToplevel):
                       command=lambda: self.seek(0)).pack(side="left", padx=4)
         self.time_lbl = ctk.CTkLabel(tr, text="", width=170)
         self.time_lbl.pack(side="left", padx=8)
+        self.magnet = tk.BooleanVar(value=True)
+        ctk.CTkCheckBox(tr, text="Magnet", variable=self.magnet, width=80).pack(side="left", padx=4)
         self.mute = tk.BooleanVar(value=False)
         ctk.CTkCheckBox(tr, text="Mute", variable=self.mute, width=70).pack(side="left", padx=4)
         ctk.CTkLabel(tr, text="Zoom", text_color=GREY).pack(side="left", padx=(20, 4))
@@ -178,6 +184,12 @@ class ShortEditor(ctk.CTkToplevel):
         self.bind("<Left>", lambda e: self.seek(self.t - 0.1))
         self.bind("<Right>", lambda e: self.seek(self.t + 0.1))
         self.bind("<Home>", lambda e: self.seek(0))
+        self.bind("<Control-b>", lambda e: self.do_split())
+        self.bind("<q>", lambda e: self.do_trim("l"))
+        self.bind("<w>", lambda e: self.do_trim("r"))
+        self.bind("<Control-d>", lambda e: self.do_duplicate())
+        self.bind("<Up>", lambda e: self.jump(-1))
+        self.bind("<Down>", lambda e: self.jump(1))
 
     # ================================================================ geometry helpers
     def calc_span(self):
@@ -537,6 +549,40 @@ class ShortEditor(ctk.CTkToplevel):
         self.update_labels()
         self.schedule_still()
 
+    def do_trim(self, side):
+        """Q / W (like CapCut): cut the piece under the playhead from its start (Q) or to its end (W)."""
+        self.stop_play()
+        i, src = self.m.locate(self.t)
+        s, e = self.m.p[i]
+        if side == "l" and src - s > 0.1 and e - src > 0.15:
+            self.m.set_edge(i, "l", src)
+            self.t = self.m.starts()[i]
+        elif side == "r" and e - src > 0.1 and src - s > 0.15:
+            self.m.set_edge(i, "r", src)
+        else:
+            return
+        self.sel = i
+        self.edited()
+
+    def do_duplicate(self):
+        self.stop_play()
+        if 0 <= self.sel < len(self.m.p):
+            s, e = self.m.p[self.sel]
+            self.m.snap()
+            self.m.p.insert(self.sel + 1, [s, e])
+            self.sel += 1
+            self.edited()
+
+    def jump(self, d):
+        """Up / Down: the playhead jumps to the previous / next cut."""
+        st = self.m.starts() + [self.m.total]
+        if d < 0:
+            c = [x for x in st if x < self.t - 0.05]
+            self.seek(c[-1] if c else 0.0)
+        else:
+            c = [x for x in st if x > self.t + 0.05]
+            self.seek(c[0] if c else self.m.total)
+
     def do_split(self):
         self.stop_play()
         k = self.m.split(self.t)
@@ -729,6 +775,10 @@ class ShortEditor(ctk.CTkToplevel):
 
     def tl_down(self, e):
         self.stop_play()
+        if e.y < 22:                              # the ruler: drag to scrub
+            self.drag = dict(kind="scrub")
+            self.seek(self.tl_t(e.x))
+            return
         h = self.hit(e.x, e.y)
         if h is None:
             self.seek(self.tl_t(e.x))
@@ -753,12 +803,35 @@ class ShortEditor(ctk.CTkToplevel):
             dt = (e.x - d["x0"]) / self.px_per_sec()
             self.m.p = [list(p) for p in d["orig"]]
             i = d["i"]
+            orig = d["orig"]
+            d["stop"] = None
             if d["side"] == "l":
-                self.m.p[i][0] = min(max(0.0, d["src0"] - dt), self.m.p[i][1] - 0.15)
+                v = min(max(0.0, d["src0"] - dt), self.m.p[i][1] - 0.15)
+                if self.magnet.get():
+                    # the movie of another piece is a wall: the edge stops exactly where that piece ends
+                    walls = [p[1] for k, p in enumerate(orig) if k != i and p[1] <= d["src0"] + 0.01]
+                    if walls and v <= max(walls) + 0.001:
+                        v, d["stop"] = max(walls), max(walls)
+                self.m.p[i][0] = v
             else:
-                self.m.p[i][1] = max(min(self.info["duration"], d["src0"] + dt), self.m.p[i][0] + 0.15)
+                v = max(min(self.info["duration"], d["src0"] + dt), self.m.p[i][0] + 0.15)
+                if self.magnet.get():
+                    walls = [p[0] for k, p in enumerate(orig) if k != i and p[0] >= d["src0"] - 0.01]
+                    if walls and v >= min(walls) - 0.001:
+                        v, d["stop"] = min(walls), min(walls)
+                    # the right edge also clicks onto the playhead
+                    st = self.m.starts()[i]
+                    want = self.m.p[i][0] + (self.t - st)
+                    if abs((v - want) * self.px_per_sec()) <= 7 and self.m.p[i][0] + 0.15 < want <= (d["stop"] or 1e9):
+                        v = want
+                self.m.p[i][1] = v
             self.redraw()
             self.update_labels()
+            if d["stop"] is not None:
+                self.note.configure(text="Magnet: it stops where the next part of the movie is already used - the two "
+                                         "pieces join without a jump.")
+        elif d["kind"] == "scrub":
+            self.seek(self.tl_t(e.x))
         elif d["kind"] == "move":
             if abs(e.x - d["x0"]) > 6:
                 d["moved"] = True
@@ -778,6 +851,8 @@ class ShortEditor(ctk.CTkToplevel):
         if d["kind"] == "edge":
             if self.m.p == d["orig"]:
                 self.m.undo_stack.pop() if self.m.undo_stack else None
+            elif d.get("stop") is not None:
+                self.m.join()                     # touching pieces that follow each other become one clean piece
             if d["side"] == "l":
                 self.t = self.m.starts()[min(d["i"], len(self.m.p) - 1)]
             self.edited()

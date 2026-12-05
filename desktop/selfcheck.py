@@ -800,6 +800,7 @@ def t_short_editor():
     ed.tl_up(e)
     assert m.total > before + 0.2, (before, m.total, m.p)
     # dragging the right edge of the FIRST piece: the short gets longer, the next piece stays as it was
+    ed.magnet.set(False)
     nxt0 = list(m.p[1])
     e.x, e.y = int(ed.tl_x(m.starts()[1])) - 3, 60
     t0_total = m.total
@@ -816,6 +817,25 @@ def t_short_editor():
     ed.do_add_chosen()
     assert len(m.p) >= n_before + 1 and abs(m.total - tot_before - 0.7) < 0.05, (m.p, m.total)
     ed.span_reset()
+    # magnet: an edge pulled into the movie of the next piece stops there and the two become one clean piece
+    ed.magnet.set(True)
+    m.snap()
+    m.p = [[1.0, 2.0], [2.6, 4.0], [6.0, 7.0]]
+    ed.edited()
+    ed.update()
+    e.x, e.y = int(ed.tl_x(m.starts()[1])) - 3, 60
+    ed.tl_down(e)
+    e.x += 400
+    ed.tl_move(e)
+    ed.tl_up(e)
+    assert m.p[0] == [1.0, 4.0] and len(m.p) == 2, m.p
+    # Q / W trims and Ctrl+D
+    ed.seek(1.0)
+    ed.do_trim("r")
+    assert abs(m.p[0][1] - 2.0) < 0.05, m.p
+    ed.sel = 0
+    ed.do_duplicate()
+    assert len(m.p) == 3
     # bring back a cut part chosen on the movie strip
     gaps = m.gaps(*ed.span)
     ed.gap_sel = [g for g in gaps if g[0] >= 2.0][0]

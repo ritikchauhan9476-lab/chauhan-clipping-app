@@ -828,7 +828,9 @@ class Studio(CaptionsMixin, ctk.CTkFrame):
         fm.menu("Bitrate mode", "rate_mode", E.RATE_MODES)
         fm.combo("Bitrate (kbps)", "bitrate", E.BITRATES)
         fm.menu("Audio bitrate", "audio_bitrate", E.ABR)
-        fm.note("Exact bitrate: the file gets the bitrate you type (50000 kbps = 50 Mbps) - this is what the file's "
+        fm.menu("Parts at the same time (faster)", "parallel", ["1", "2", "3", "4"])
+        fm.note("Parts at the same time: 2 = two parts are exported together (much faster with the NVIDIA codec; "
+                "use 1 on a weak computer). Exact bitrate: the file gets the bitrate you type (50000 kbps = 50 Mbps) - this is what the file's "
                 "Properties > Details shows. The file size is bitrate x length. Quality mode: constant quality, the "
                 "number is only an upper limit, so simple scenes can end up far below it. "
                 "Resolution 'Original' keeps your movie's own size. NVIDIA codecs use the GTX GPU; if the GPU fails "
@@ -1992,7 +1994,7 @@ class Studio(CaptionsMixin, ctk.CTkFrame):
     def hit(self, x, y):
         for idx, x0, y0, x1, y1 in reversed(getattr(self, "boxes", [])):
             if x0 <= x <= x1 and y0 <= y <= y1:
-                return idx, x0, y0
+                return idx, x0, y0, x1 - x0, y1 - y0
         return None
 
     def on_press(self, e):
@@ -2005,10 +2007,10 @@ class Studio(CaptionsMixin, ctk.CTkFrame):
         if h is None:
             self.select(None)
             return
-        idx, x0, y0 = h
+        idx, x0, y0, bw, bh = h
         if idx != self.sel:
             self.select(idx)
-        self.drag = {"idx": idx, "gx": e.x - x0, "gy": e.y - y0}
+        self.drag = {"idx": idx, "gx": e.x - x0, "gy": e.y - y0, "bw": bw, "bh": bh}
 
     def on_drag(self, e):
         if not self.drag or not self.view:
@@ -2017,6 +2019,25 @@ class Studio(CaptionsMixin, ctk.CTkFrame):
         it = self.items[self.drag["idx"]]
         left = e.x - self.drag["gx"]
         top = e.y - self.drag["gy"]
+        # magnetic guides like CapCut: the centre of the frame and its edges pull the box (hold Alt = no pull)
+        guides = []
+        if not (e.state & 0x20000):
+            bw, bh = self.drag.get("bw", 0), self.drag.get("bh", 0)
+            snap = 8
+            fx0, fx1, fy0, fy1 = ox, ox + dw, oy, oy + dh
+            cxf, cyf = ox + dw / 2, oy + dh / 2
+            for target, newleft, kind in ((cxf, cxf - bw / 2, "vc"), (fx0, fx0, "vl"), (fx1, fx1 - bw, "vr")):
+                probe = left + bw / 2 if kind == "vc" else (left if kind == "vl" else left + bw)
+                if abs(probe - target) <= snap:
+                    left = newleft
+                    guides.append(("v", target, kind == "vc"))
+                    break
+            for target, newtop, kind in ((cyf, cyf - bh / 2, "hc"), (fy0, fy0, "ht"), (fy1, fy1 - bh, "hb")):
+                probe = top + bh / 2 if kind == "hc" else (top if kind == "ht" else top + bh)
+                if abs(probe - target) <= snap:
+                    top = newtop
+                    guides.append(("h", target, kind == "hc"))
+                    break
         if not it.get("hcenter"):                       # a centred axis stays centred while dragging
             it["x"] = round(min(100.0, max(0.0, (left - ox) / dw * 100)), 2)
         if not it.get("vcenter"):
@@ -2028,6 +2049,12 @@ class Studio(CaptionsMixin, ctk.CTkFrame):
         if fy:
             fy.set(it["y"])
         self.draw_boxes()
+        for axis, pos, centre in guides:
+            col = "#FF2BD6" if centre else "#00E5FF"
+            if axis == "v":
+                self.cv.create_line(pos, oy, pos, oy + dh, fill=col, width=2, dash=(6, 4), tags=("box",))
+            else:
+                self.cv.create_line(ox, pos, ox + dw, pos, fill=col, width=2, dash=(6, 4), tags=("box",))
         self.schedule_render()
 
     def on_release(self, e):

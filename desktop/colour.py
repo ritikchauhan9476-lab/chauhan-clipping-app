@@ -289,9 +289,13 @@ def ffmpeg_local(s, width, cur, newlab, fe):
         lab = newlab()
         n = lab[2:-1]
         k = 1.4 * h
-        lines.append(f"{cur}format=yuv444p,split[hda{n}][hdb{n}]")
+        # out = A + (A - blur(A)) * k on the brightness, with fast built-in blends (no per-pixel expression):
+        # grainextract gives A - B + 128, a lookup table scales it by k, grainmerge adds it back to A
+        lines.append(f"{cur}format=yuv420p,split=3[hda{n}][hdb{n}][hde{n}]")
         lines.append(f"[hdb{n}]gblur=sigma={hdr_sigma(width):.1f}:planes=1[hdc{n}]")
-        lines.append(f"[hda{n}][hdc{n}]blend=c0_expr='clip(A+(A-B)*{k:.3f},0,255)':c1_expr='A':c2_expr='A'{lab}")
+        lines.append(f"[hda{n}][hdc{n}]blend=c0_mode=grainextract:c1_mode=normal:c2_mode=normal,"
+                     f"lutyuv=y='clip(128+(val-128)*{k:.3f},0,255)'[hdd{n}]")
+        lines.append(f"[hde{n}][hdd{n}]blend=c0_mode=grainmerge:c1_mode=normal:c2_mode=normal{lab}")
         cur = lab
     return lines, cur
 

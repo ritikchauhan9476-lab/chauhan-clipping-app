@@ -1,5 +1,5 @@
 """Viral Clipper - engine: ffmpeg edit pipeline + AI clip finder + Simple part-by-part editor."""
-import os, re, sys, json, math, shutil, subprocess, csv, site, tempfile
+import os, re, sys, json, math, shutil, subprocess, csv, site, tempfile, threading
 import numpy as np
 import scoring as SC
 import colour as CL
@@ -82,7 +82,7 @@ DEFAULTS = dict(
     speed=1.0, vfade_in=0.0, vfade_out=0.0, fx_bw=False, fx_sepia=False, fx_blur=0.0, fx_denoise=False,
     fx_stab=False,
     bg_color="#1E1E1E", blur_amount=25, fit_scale=100.0, fit_y=50.0,   # background of the final frame
-    lut_path="", lut_mix=1.0,
+    lut_path="", lut_mix=1.0, parallel=2,
     tv_on=False, tv_bg="builtin:Neon gaming room", tv_fit="Fill the screen", tv_scale=100.0, tv_x=0.0, tv_y=0.0,                                           # a .cube LUT (CC presets) + its strength
     **CL.NEW_DEFAULTS,                                                  # tint, exposure, shadows, ... (colour.py)
     # chroma key
@@ -1062,6 +1062,22 @@ def build_command(movie, start, dur, out, s, info, crop=None, codec=None, previe
         if ks < 0.97:
             sw, sh = max(32, ev(sw * ks)), max(32, ev(sh * ks))
             pre.append(f"scale={sw}:{sh}:flags=fast_bilinear")
+    elif s["resolution"] != "Original" and not (s.get("_layout") or {}).get("mode") and not s.get("tv_on"):
+        # export speed: the movie is made only as big as it is shown BEFORE colour, effects and blur work on it
+        # (a 1080p movie in a 9:16 frame is shown 1080 wide: 3x fewer pixels for every filter, same result)
+        try:
+            _, _, cw0, ch0 = source_crop_box(s, sw, sh)
+            OW0, OH0 = out_size(s, cw0, ch0)
+            if s["fit_mode"].startswith("Crop"):
+                need = max(OW0 / cw0, OH0 / ch0)
+            else:
+                need = min(OW0 / cw0, OH0 / ch0) * max(30.0, float(s.get("fit_scale", 100))) / 100.0
+            need *= 1.2                                   # room for zoom effects / punch-in
+            if need < 0.85:
+                sw, sh = max(64, ev(sw * need)), max(64, ev(sh * need))
+                pre.append(f"scale={sw}:{sh}:flags=lanczos")
+        except Exception:
+            pass
     pre.append("setsar=1")
     fl.append(f"{vin}{','.join(pre)}[v0]")
 
@@ -1153,8 +1169,10 @@ def build_command(movie, start, dur, out, s, info, crop=None, codec=None, previe
                 n = st["n"] + 1
                 amt = max(2, min(int(s["blur_amount"]), min(OW, OH) // 4))
                 fl.append(f"{st['cur']}split=2[ga{n}][gb{n}]")
-                fl.append(f"[ga{n}]scale={OW}:{OH}:force_original_aspect_ratio=increase,crop={OW}:{OH},"
-                          f"boxblur={amt}:3[gk{n}]")
+                # the blurred background is made at 1/4 size and scaled up: looks the same, 10x less work
+                qw, qh = max(16, ev(OW / 4)), max(16, ev(OH / 4))
+                fl.append(f"[ga{n}]scale={qw}:{qh}:force_original_aspect_ratio=increase:flags=fast_bilinear,"
+                          f"crop={qw}:{qh},boxblur={max(1, amt // 4)}:3,scale={OW}:{OH}:flags=bilinear[gk{n}]")
                 fl.append(f"[gb{n}]scale={fw}:{fh}:flags=lanczos[gf{n}]")
                 lab = newlab()
                 fl.append(f"[gk{n}][gf{n}]overlay=(W-w)/2:(H-h)*{fy:.4f}{lab}")
@@ -1347,11 +1365,14 @@ def build_command(movie, start, dur, out, s, info, crop=None, codec=None, previe
                           f"{norm}{boost},atrim=0:{dur:.3f},{fades}[aout]")
             amap = ["-map", "[aout]"]
 
+    # GPU decoding: when playing, and for exports with the NVIDIA encoder (frames come back to the CPU filters);
+    # if it fails, Runner.cut runs the same again without it
+    hw = bool(live) or ("NVIDIA" in str(codec or s.get("codec", "")) and not s.get("_no_hw") and not s.get("_fast"))
     if ss_base is not None:
-        cmd = ["ffmpeg", "-nostdin", "-y", "-v", "error"] + (["-hwaccel", "auto"] if live else []) + \
+        cmd = ["ffmpeg", "-nostdin", "-y", "-v", "error"] + (["-hwaccel", "auto"] if hw else []) + \
               ["-ss", f"{ss_base:.3f}", "-t", f"{read_len:.3f}", "-i", movie]
     else:
-        cmd = ["ffmpeg", "-nostdin", "-y", "-v", "error"] + (["-hwaccel", "auto"] if live else []) + \
+        cmd = ["ffmpeg", "-nostdin", "-y", "-v", "error"] + (["-hwaccel", "auto"] if hw else []) + \
               ["-ss", f"{start:.2f}", "-t", f"{dur:.2f}", "-i", movie]
     for a in inp:
         cmd += a
@@ -1417,6 +1438,10 @@ class Runner:
                     try: os.remove(t)
                     except OSError: pass
         ok, err = run(S["codec"])
+        if not ok and not self.stop_flag and "NVIDIA" in S["codec"]:
+            self.log("GPU decoding / encoding failed, trying again without GPU decoding ...")
+            S = dict(S, _no_hw=True)
+            ok, err = run(S["codec"])
         if not ok and not self.stop_flag and "NVIDIA" in S["codec"]:
             self.log("GPU encoder failed, retrying with CPU encoder (libx264)...")
             ok, err = run("H.264 (CPU)")
@@ -1756,77 +1781,124 @@ class StudioEngine(Runner):
     prepare(plan) -> plan or None: optional hook called right before each plan is rendered (used by the
     dialogue cut to analyse that part only), so the first clip is ready while the next one is still waiting."""
 
+    def stop(self):
+        Runner.stop(self)
+        for r in list(getattr(self, "subs", [])):
+            r.stop()
+
     def process(self, movie, plans, out_dir, prepare=None):
+        self._movie = movie
         info = probe_info(movie)
         crop = detect_crop(movie, info["duration"]) if self.s["auto_crop"] else None
         os.makedirs(out_dir, exist_ok=True)
-        total, done = len(plans), 0
-        for i, p in enumerate(plans, 1):
-            if self.stop_flag:
-                break
-            self.progress((i - 1) / max(1, total), f"Part {i}/{total}: {p['file']}")
-            if prepare:
-                try:
-                    p = prepare(p)
-                except Exception as e:
-                    self.log(f"Part {i}: analysis failed ({str(e)[:200]}) - skipped.")
-                    p = None
-                if not p:
-                    self.log(f"Part {i}: no dialogue found - skipped.")
-                    continue
-            final = os.path.join(out_dir, p["file"])
-            pieces = [pc for pc in p["pieces"] if pc[1] > 0.3]
-            if not pieces:
-                self.log(f"Part {i}: nothing is left after removing silence - skipped.")
-                continue
-            S = dict(self.s, overlays=p["overlays"], texts=p["texts"])
-            S.update(p.get("extra") or {})
-            req = S.pop("_layout_req", None)
-            if req and not S.get("_layout"):
-                try:
-                    import viral as VR
-                    self.log(f"Part {i}: finding the faces for the layout ...")
-                    S["_layout"] = VR.plan_layout(movie, p["start"], p["end"], req["mode"], info, self.log,
-                                                  req.get("cam")) or {}
-                except Exception as e:
-                    self.log(f"Part {i}: face finding failed ({str(e)[:200]}) - normal picture.")
-            if p.get("single_pass"):
-                self.log(f"Part {i}: cutting {len(pieces)} dialogue piece(s) into one clip ...")
-                ok = bool(self.cut(movie, pieces[0][0], 0, final, info, crop, S, pieces=pieces))
-            elif len(pieces) == 1:
-                ok = bool(self.cut(movie, pieces[0][0], pieces[0][1], final, info, crop, S))
-            else:
-                seg = os.path.join(out_dir, f"_seg{i:03d}")
-                shutil.rmtree(seg, ignore_errors=True)
-                os.makedirs(seg)
-                ok, segs = True, []
-                for k, (t0, d) in enumerate(pieces, 1):
-                    sp = os.path.join(seg, f"p{k:03d}.mp4")
-                    self.log(f"Part {i}: piece {k}/{len(pieces)} ...")
-                    Sk = S if k == 1 else {kk: vv for kk, vv in S.items() if kk != "_hook"}   # the hook only at the start
-                    ok = bool(self.cut(movie, t0, d, sp, info, crop, Sk)) and ok
-                    segs.append(sp)
-                    if self.stop_flag:
-                        break
-                if ok and not self.stop_flag:
-                    ok, err = concat_files(segs, final)
-                    if not ok:
-                        self.log("Join error: " + err)
-                shutil.rmtree(seg, ignore_errors=True)
-            if self.stop_flag:
-                break
-            if ok:
-                done += 1
-                if p.get("after"):
-                    try:
-                        p["after"](final)
-                    except Exception as e:
-                        self.log(f"Part {i}: cover / post text failed ({str(e)[:200]})")
-                self.on_clip(dict(path=final, n=i, start=p["start"], end=p["end"], score=None,
-                                  category="Clip", text=p.get("label", ""), reason=""))
-            else:
-                self.log(f"Part {i} failed (see the error above).")
+        total = len(plans)
+        self.subs = []
+        self._prep_lock = threading.Lock()
+        n_par = max(1, min(4, int(self.s.get("parallel", 2) or 1)))
+        if total <= 1 or n_par <= 1:
+            done = 0
+            for i, p in enumerate(plans, 1):
+                if self.stop_flag:
+                    break
+                self.progress((i - 1) / max(1, total), f"Part {i}/{total}: {p['file']}")
+                done += 1 if self._plan(self, i, p, info, crop, out_dir, prepare) else 0
+        else:
+            # export speed: several parts at the same time (GPU encoder and CPU filters are used much better)
+            self.log(f"Exporting {n_par} parts at the same time.")
+            todo = list(enumerate(plans, 1))
+            lock = threading.Lock()
+            state = {"done": 0, "finished": 0}
+            self.progress(0.0, f"0/{total} parts finished ...")
+
+            def worker():
+                r = Runner(self.s, self.log, self.progress, self.on_clip)
+                self.subs.append(r)
+                while not self.stop_flag:
+                    with lock:
+                        if not todo:
+                            return
+                        i, p = todo.pop(0)
+                    ok = self._plan(r, i, p, info, crop, out_dir, prepare)
+                    with lock:
+                        state["finished"] += 1
+                        state["done"] += 1 if ok else 0
+                        if not self.stop_flag:
+                            self.progress(state["finished"] / max(1, total),
+                                          f"{state['finished']}/{total} parts finished ...")
+            threads = [threading.Thread(target=worker, daemon=True) for _ in range(min(n_par, total))]
+            for t in threads:
+                t.start()
+            for t in threads:
+                t.join()
+            done = state["done"]
         self.progress(1.0 if not self.stop_flag else done / max(1, total),
                       "Stopped." if self.stop_flag else f"Done - {done}/{total} parts exported.")
         self.log(f"Finished. {done}/{total} parts in: {out_dir}")
         return done
+
+    def _plan(self, r, i, p, info, crop, out_dir, prepare):
+        """Exports one plan with runner r (self, or a parallel worker). Returns True when the file was made."""
+        movie = self._movie
+        if prepare:
+            try:
+                with self._prep_lock:
+                    p = prepare(p)
+            except Exception as e:
+                self.log(f"Part {i}: analysis failed ({str(e)[:200]}) - skipped.")
+                p = None
+            if not p:
+                self.log(f"Part {i}: no dialogue found - skipped.")
+                return False
+        final = os.path.join(out_dir, p["file"])
+        pieces = [pc for pc in p["pieces"] if pc[1] > 0.3]
+        if not pieces:
+            self.log(f"Part {i}: nothing is left after removing silence - skipped.")
+            return False
+        S = dict(self.s, overlays=p["overlays"], texts=p["texts"])
+        S.update(p.get("extra") or {})
+        req = S.pop("_layout_req", None)
+        if req and not S.get("_layout"):
+            try:
+                import viral as VR
+                self.log(f"Part {i}: finding the faces for the layout ...")
+                S["_layout"] = VR.plan_layout(movie, p["start"], p["end"], req["mode"], info, self.log,
+                                              req.get("cam")) or {}
+            except Exception as e:
+                self.log(f"Part {i}: face finding failed ({str(e)[:200]}) - normal picture.")
+        stopped = lambda: r.stop_flag or self.stop_flag
+        if p.get("single_pass"):
+            self.log(f"Part {i}: cutting {len(pieces)} dialogue piece(s) into one clip ...")
+            ok = bool(r.cut(movie, pieces[0][0], 0, final, info, crop, S, pieces=pieces))
+        elif len(pieces) == 1:
+            ok = bool(r.cut(movie, pieces[0][0], pieces[0][1], final, info, crop, S))
+        else:
+            seg = os.path.join(out_dir, f"_seg{i:03d}")
+            shutil.rmtree(seg, ignore_errors=True)
+            os.makedirs(seg)
+            ok, segs = True, []
+            for k, (t0, d) in enumerate(pieces, 1):
+                sp = os.path.join(seg, f"p{k:03d}.mp4")
+                self.log(f"Part {i}: piece {k}/{len(pieces)} ...")
+                Sk = S if k == 1 else {kk: vv for kk, vv in S.items() if kk != "_hook"}   # the hook only at the start
+                ok = bool(r.cut(movie, t0, d, sp, info, crop, Sk)) and ok
+                segs.append(sp)
+                if stopped():
+                    break
+            if ok and not stopped():
+                ok, err = concat_files(segs, final)
+                if not ok:
+                    self.log("Join error: " + err)
+            shutil.rmtree(seg, ignore_errors=True)
+        if stopped():
+            return False
+        if ok:
+            if p.get("after"):
+                try:
+                    p["after"](final)
+                except Exception as e:
+                    self.log(f"Part {i}: cover / post text failed ({str(e)[:200]})")
+            self.on_clip(dict(path=final, n=i, start=p["start"], end=p["end"], score=None,
+                              category="Clip", text=p.get("label", ""), reason=""))
+            return True
+        self.log(f"Part {i} failed (see the error above).")
+        return False
