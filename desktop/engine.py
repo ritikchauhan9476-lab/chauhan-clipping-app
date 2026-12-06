@@ -83,7 +83,10 @@ DEFAULTS = dict(
     fx_stab=False,
     bg_color="#1E1E1E", blur_amount=25, fit_scale=100.0, fit_y=50.0,   # background of the final frame
     lut_path="", lut_mix=1.0, parallel=2,
-    tv_on=False, tv_bg="builtin:Neon gaming room", tv_fit="Fill the screen", tv_scale=100.0, tv_x=0.0, tv_y=0.0,                                           # a .cube LUT (CC presets) + its strength
+    tv_on=False, tv_bg="builtin:Neon gaming room", tv_fit="Fill the screen", tv_scale=100.0, tv_x=0.0, tv_y=0.0,
+    # scene changes (scenes.py): fade transition on / off, and every scene's own left-right position on / off
+    trans_on=False, trans_type="Fade through black", trans_sec=0.6, trans_min=3.0, scene_sens="Normal",
+    scene_on=False, scene_x={},                                           # a .cube LUT (CC presets) + its strength
     **CL.NEW_DEFAULTS,                                                  # tint, exposure, shadows, ... (colour.py)
     # chroma key
     chroma_on=False, chroma_color="#00FF00", chroma_sim=0.15, chroma_blend=0.10,
@@ -119,6 +122,9 @@ def sanitize(s):
         elif isinstance(d, list):
             if not isinstance(s[k], list):
                 s[k] = []
+        elif isinstance(d, dict):
+            if not isinstance(s[k], dict):
+                s[k] = {}
         else:
             s[k] = str(s[k])
     for k, vals in CHOICES.items():
@@ -128,6 +134,12 @@ def sanitize(s):
     s["blur_amount"] = int(min(60, max(5, s["blur_amount"])))
     s["fit_scale"] = float(min(100.0, max(30.0, s["fit_scale"])))
     s["fit_y"] = float(min(100.0, max(0.0, s["fit_y"])))
+    s["trans_sec"] = float(min(2.0, max(0.2, s["trans_sec"])))
+    s["trans_min"] = float(min(30.0, max(0.0, s["trans_min"])))
+    if s["trans_type"] not in ("Fade through black", "Fade through white"):
+        s["trans_type"] = "Fade through black"
+    if s["scene_sens"] not in ("Low (only big changes)", "Normal", "High (every small change)"):
+        s["scene_sens"] = "Normal"
     CL.clamp(s)
     if s.get("music_file") and not s["audios"]:
         s["audios"] = [dict(AUDIO_DEFAULT, path=s["music_file"], volume=int(s.get("music_volume", 60)),
@@ -1043,6 +1055,33 @@ def build_command(movie, start, dur, out, s, info, crop=None, codec=None, previe
         read_len = max(a + d for a, d in pieces) - ss_base + 0.3
     st = dict(idx=1, n=0, cur="[v0]")
     fps = info["fps"]
+    # scene changes: fade transitions + every scene's own left-right position (only scenes already found are used;
+    # Runner.cut finds them before an export, the player uses what was found)
+    sc_changes, sc_segs, sc_xs = [], [], None
+    if s.get("trans_on") or s.get("scene_on"):
+        try:
+            import scenes as SN
+            cuts_ = SN.all_cuts(movie, SN.threshold(s))
+            if cuts_:
+                sc_changes, sc_segs = SN.clip_timeline(cuts_, start, dur, pieces)
+                if s.get("scene_on") and SN.positions(s, movie):
+                    sc_xs = [SN.x_for(s, movie, cuts_, mt) for _, mt in sc_segs]
+                    if len(set(sc_xs)) <= 1 and abs(sc_xs[0] - float(s.get("crop_x", 50))) < 1e-6:
+                        sc_xs = None
+                if not s.get("trans_on"):
+                    sc_changes = []
+                else:
+                    sc_changes = SN.keep_long(sc_changes, dur, float(s.get("trans_min", 3.0)))
+        except Exception:
+            sc_changes, sc_xs = [], None
+
+    def scene_x_px(room, default_px):
+        """crop x of the picture: one fixed number, or a time expression when scenes have their own position."""
+        if not sc_xs or room <= 0:
+            return str(default_px)
+        import scenes as SN
+        e, _ = SN.x_expr(sc_segs, [int(room * min(100.0, max(0.0, x)) / 100) // 2 * 2 for x in sc_xs])
+        return f"'{e}'"
     sw, sh = info["w"], info["h"]
     pre = []
     if crop and s["auto_crop"]:
@@ -1118,6 +1157,11 @@ def build_command(movie, start, dur, out, s, info, crop=None, codec=None, previe
     lines_, cur_ = CL.ffmpeg_local(s, sw, st["cur"], newlab, fe)       # LUT + HDR detail
     fl.extend(lines_)
     st["cur"] = cur_
+    if sc_changes:                      # fade transition at the scene changes (picture only, before text / overlays)
+        import scenes as SN
+        ftr = SN.fade_filter(s, sc_changes)
+        if ftr:
+            add(ftr)
 
     def clip_t(t_abs):
         """movie time -> time in this clip (None = cut out)."""
@@ -1138,15 +1182,17 @@ def build_command(movie, start, dur, out, s, info, crop=None, codec=None, previe
         # TV screen setup: the (cropped) video plays inside the green screen of the setup picture
         cx, cy, cw, ch = source_crop_box(s, sw, sh)
         if (cw, ch) != (sw, sh):
-            add(f"crop={cw}:{ch}:{cx}:{cy},setsar=1")
+            add(f"crop={cw}:{ch}:{scene_x_px(sw - cw, cx)}:{cy},setsar=1")
         sw, sh = cw, ch
         OW, OH = out_size(s, sw, sh)
         st["cur"] = TV.filters(s, OW, OH, st["cur"], newlab, add_input, fl, sw, sh)
     else:
         # 1) IMPORTED MOVIE crop: ratio, zoom and position (this is the picture you see inside the frame)
         cx, cy, cw, ch = source_crop_box(s, sw, sh)
+        room_used = False
         if (cw, ch) != (sw, sh):
-            add(f"crop={cw}:{ch}:{cx}:{cy},setsar=1")
+            add(f"crop={cw}:{ch}:{scene_x_px(sw - cw, cx)}:{cy},setsar=1")
+            room_used = sw - cw > 0
         sw, sh = cw, ch
 
         # 2) FINAL OUTPUT frame: its own ratio + resolution. The cropped picture is fitted into it.
@@ -1159,7 +1205,8 @@ def build_command(movie, start, dur, out, s, info, crop=None, codec=None, previe
         elif crop_mode:
             f = max(OW / sw, OH / sh)
             nw, nh = max(OW, ev_up(sw * f)), max(OH, ev_up(sh * f))
-            add(f"scale={nw}:{nh}:flags=lanczos,crop={OW}:{OH}:{(nw - OW) // 2}:{(nh - OH) // 2},setsar=1")
+            fx_ = scene_x_px(nw - OW, (nw - OW) // 2) if not room_used else str((nw - OW) // 2)
+            add(f"scale={nw}:{nh}:flags=lanczos,crop={OW}:{OH}:{fx_}:{(nh - OH) // 2},setsar=1")
         else:
             # the movie sits inside the frame: size = fit_scale % of the biggest size that fits, position = fit_y %
             k = min(OW / sw, OH / sh) * pct / 100.0
@@ -1426,6 +1473,17 @@ class Runner:
 
     def cut(self, movie, start, dur, out, info, crop, settings=None, pieces=None):
         S = settings or self.s
+        if S.get("trans_on") or S.get("scene_on"):
+            # the scene changes of this clip must be known (found once, then kept)
+            try:
+                import scenes as SN
+                a0 = min(float(a) for a, _ in pieces) if pieces else float(start)
+                b0 = max(float(a) + float(d) for a, d in pieces) if pieces else float(start) + float(dur)
+                SN.ensure(movie, a0, b0, SN.threshold(S), self.log, stop=lambda: self.stop_flag)
+            except Exception as e:
+                self.log(f"Scene changes could not be found ({e}) - exporting without them.")
+            if self.stop_flag:
+                return False
 
         def run(codec):
             cmd, tmp = build_command(movie, start, dur, out, S, info, crop, codec, pieces=pieces)

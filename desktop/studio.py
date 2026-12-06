@@ -347,6 +347,7 @@ class Studio(CaptionsMixin, ctk.CTkFrame):
     # ---------------- right: speed, fades, effects
     def build_fx(self, tab):
         f = self.scroll(tab)
+        self.build_scenes(f)
         ctk.CTkLabel(f, text="SPEED", font=ctk.CTkFont(size=13, weight="bold"), text_color=NEON).pack(
             anchor="w", padx=10, pady=(10, 0))
         row = ctk.CTkFrame(f, fg_color="transparent")
@@ -388,6 +389,250 @@ class Studio(CaptionsMixin, ctk.CTkFrame):
                              "and free crop are in Aspect & Crop. Stabilise and noise clean-up are seen in Play and "
                              "the export (not in the still picture).",
                      text_color=GREY, wraplength=340, justify="left", anchor="w").pack(anchor="w", padx=10, pady=(4, 8))
+
+    # ---------------- scene changes: fade transition + every scene's own left-right position
+    def build_scenes(self, f):
+        import scenes as SN
+        self.sc_busy = False
+        self.sc_prog = None
+        bold = ctk.CTkFont(size=13, weight="bold")
+        ctk.CTkLabel(f, text="SCENE CHANGES", font=bold, text_color=NEON).pack(anchor="w", padx=10, pady=(10, 0))
+        ctk.CTkLabel(f, text="A scene change is where the movie cuts to a new shot. Both switches below can be "
+                             "turned on and off on their own.", text_color=GREY, wraplength=340, justify="left",
+                     anchor="w").pack(anchor="w", padx=10, pady=(0, 2))
+        inner = ctk.CTkFrame(f, fg_color="transparent")
+        inner.pack(fill="x")
+        fm = Form(inner, self.cfg_v, self.cfg, self.sc_settings_changed)
+        fm.menu("Scene detection", "scene_sens", list(SN.SENS))
+        row = ctk.CTkFrame(f, fg_color="transparent")
+        row.pack(fill="x", padx=8, pady=2)
+        self.sc_find_btn = ctk.CTkButton(row, text="Find scenes", width=110, command=self.sc_find)
+        self.sc_find_btn.pack(side="left")
+        self.sc_status = ctk.CTkLabel(row, text="", text_color=GREY, anchor="w", wraplength=210, justify="left")
+        self.sc_status.pack(side="left", padx=8)
+        inner = ctk.CTkFrame(f, fg_color="transparent")
+        inner.pack(fill="x")
+        fm = Form(inner, self.cfg_v, self.cfg, self.sc_settings_changed)
+        fm.header("1. Fade transition")
+        fm.check("Fade transition at every scene change", "trans_on")
+        fm.menu("Transition", "trans_type", list(SN.TYPES))
+        for key, label, lo, hi, step in (("trans_sec", "Transition length (s)", 0.2, 2.0, 0.1),
+                                         ("trans_min", "No transition when a scene is shorter than (s)", 0, 10, 0.5)):
+            nf = NumField(f, label, lo, hi, step, self.cfg[key], "{:.1f}", lambda v, k=key: self.set_cfg(k, v),
+                          label_width=150)
+            nf.pack(fill="x", padx=6, pady=2)
+            self.pro_fields[key] = nf
+        ctk.CTkLabel(f, text="The picture fades out and the next scene fades in. The SOUND is not touched. Quick cuts "
+                             "(a scene shorter than the number above, e.g. 2-3 s) get no transition. Seen in Play and "
+                             "in the export (Auto Short has its own switch in its panel).", text_color=GREY,
+                     wraplength=340, justify="left", anchor="w").pack(anchor="w", padx=10, pady=(0, 4))
+        inner = ctk.CTkFrame(f, fg_color="transparent")
+        inner.pack(fill="x")
+        fm = Form(inner, self.cfg_v, self.cfg, self.sc_settings_changed)
+        fm.header("2. Every scene's own position (left / right)")
+        fm.check("Move every scene left / right on its own", "scene_on")
+        self.sc_lbl = ctk.CTkLabel(f, text="", text_color=TEXT, anchor="w", wraplength=340, justify="left")
+        self.sc_lbl.pack(anchor="w", padx=10, pady=(2, 2))
+        row = ctk.CTkFrame(f, fg_color="transparent")
+        row.pack(fill="x", padx=8, pady=2)
+        ctk.CTkButton(row, text="◀ Previous scene", width=130, fg_color=QUIET, hover_color=QUIET_H, text_color=TEXT,
+                      command=lambda: self.sc_jump(-1)).pack(side="left", padx=2)
+        ctk.CTkButton(row, text="Next scene ▶", width=130, fg_color=QUIET, hover_color=QUIET_H, text_color=TEXT,
+                      command=lambda: self.sc_jump(1)).pack(side="left", padx=2)
+        self.sc_x = NumField(f, "This scene left-right %", 0, 100, 1, self.cfg["crop_x"], "{:.0f}", self.sc_set_x,
+                             label_width=150)
+        self.sc_x.pack(fill="x", padx=6, pady=3)
+        qr = ctk.CTkFrame(f, fg_color="transparent")
+        qr.pack(fill="x", padx=8, pady=2)
+        for txt, v in (("Left", 0), ("Centre", 50), ("Right", 100)):
+            ctk.CTkButton(qr, text=txt, width=64, fg_color=QUIET, hover_color=QUIET_H, text_color=TEXT,
+                          command=lambda v=v: (self.sc_x.set(v), self.sc_set_x(v))).pack(side="left", padx=2)
+        ctk.CTkButton(qr, text="Same as main", width=100, fg_color=QUIET, hover_color=QUIET_H, text_color=TEXT,
+                      command=self.sc_reset_one).pack(side="left", padx=2)
+        ctk.CTkButton(f, text="Reset every scene to the main position", fg_color=QUIET, hover_color=QUIET_H,
+                      text_color=TEXT, command=self.sc_reset_all).pack(anchor="w", padx=10, pady=2)
+        ctk.CTkLabel(f, text="Go to a scene (position slider, Play or the scene buttons), then move it: every frame "
+                             "of that scene uses it, the next scene keeps its own. Scenes you did not move use the main "
+                             "'Move left-right' (Aspect & Crop). There must be room to move: crop the movie (Aspect & "
+                             "Crop > crop ratio 9:16 / 1:1 or zoom) or use output Background = Crop.",
+                     text_color=GREY, wraplength=340, justify="left", anchor="w").pack(anchor="w", padx=10, pady=(0, 8))
+        try:
+            self.sc_refresh()
+        except Exception:
+            pass
+
+    def sc_settings_changed(self):
+        before = (self.cfg.get("scene_on"), self.cfg.get("trans_on"), self.cfg.get("scene_sens"))
+        self.sync_cfg_and_render()
+        self.sc_refresh()
+        after = (self.cfg.get("scene_on"), self.cfg.get("trans_on"), self.cfg.get("scene_sens"))
+        if after != before and (after[0] or after[1]) and self.movie and not self.sc_busy:
+            import scenes as SN
+            a, b = self.sc_range()
+            if not SN.scanned(self.movie, a, b, SN.threshold(self.cfg)):
+                self.sc_find()
+
+    def sc_range(self):
+        """The part of the movie whose scenes are found: the ticked parts (or the whole movie)."""
+        ps = [p for p in (self.parts or []) if p.get("on", True)] or ([self.current_part()] if self.movie else [])
+        if not ps:
+            return 0.0, float(self.dur or 0)
+        return max(0.0, min(float(p["start"]) for p in ps)), min(float(self.dur or 1e9), max(float(p["end"]) for p in ps))
+
+    def sc_find(self):
+        import scenes as SN
+        if not self.movie:
+            messagebox.showwarning("Scenes", "Please choose a movie first.")
+            return
+        if self.sc_busy:
+            return
+        a, b = self.sc_range()
+        thr = SN.threshold(self.cfg)
+        movie = self.movie
+        self.sc_busy = True
+        self.sc_prog = 0.0
+        self.sc_find_btn.configure(state="disabled")
+        self.sc_status.configure(text="Finding scenes ... 0 %")
+
+        def work():
+            err = ""
+            try:
+                SN.ensure(movie, a, b, thr, progress=lambda fr: setattr(self, "sc_prog", fr))
+            except Exception as e:
+                err = str(e)
+            self.sc_prog = ("done", err)
+        threading.Thread(target=work, daemon=True).start()
+        self.after(300, self.sc_poll)
+
+    def sc_poll(self):
+        v = self.sc_prog
+        if isinstance(v, tuple):
+            self.sc_busy = False
+            self.sc_prog = None
+            self.sc_find_btn.configure(state="normal")
+            if v[1]:
+                self.sc_status.configure(text="Could not find the scenes: " + v[1][-120:])
+            self.sc_refresh()
+            self.schedule_render()
+            return
+        if v is not None:
+            self.sc_status.configure(text=f"Finding scenes ... {int(v * 100)} %")
+        self.after(300, self.sc_poll)
+
+    def sc_now(self):
+        part = self.current_part()
+        return min(max(0.0, part["start"] + self.t_rel), max(0.0, self.dur - 0.05))
+
+    def sc_cuts(self):
+        import scenes as SN
+        return SN.all_cuts(self.movie, SN.threshold(self.cfg)) if self.movie else []
+
+    def sc_refresh(self):
+        """The scene at the preview position, and its left-right number."""
+        import scenes as SN
+        if not hasattr(self, "sc_lbl"):
+            return
+        if not self.movie:
+            self.sc_lbl.configure(text="Choose a movie, then press Find scenes.")
+            return
+        thr = SN.threshold(self.cfg)
+        a, b = self.sc_range()
+        cuts = self.sc_cuts()
+        n_in = len([c for c in cuts if a < c < b]) + 1
+        if not self.sc_busy:
+            if SN.scanned(self.movie, a, b, thr):
+                self.sc_status.configure(text=f"{n_in} scenes in {tstr(a)} - {tstr(b)}")
+            else:
+                self.sc_status.configure(text="Not searched yet (export finds them by itself)")
+        t = self.sc_now()
+        s0, s1, idx = SN.scene_bounds(cuts, t, self.dur)
+        moved = SN.positions(self.cfg, self.movie).get(SN.tkey(s0))
+        x = SN.x_for(self.cfg, self.movie, cuts, t)
+        self.sc_lbl.configure(text=f"Scene {idx + 1} of {len(cuts) + 1}:  {tstr(s0)} - {tstr(s1)}   "
+                                   f"({'moved to ' + format(x, '.0f') + ' %' if moved is not None else 'main position'})")
+        try:
+            if abs(float(self.sc_x.get()) - x) > 0.01:
+                self.sc_x.set(x)
+        except Exception:
+            pass
+
+    def sc_set_x(self, v):
+        import scenes as SN
+        if not self.movie:
+            return
+        cuts = self.sc_cuts()
+        if not cuts and not SN.scanned(self.movie, *self.sc_range(), SN.threshold(self.cfg)):
+            messagebox.showinfo("Scenes", "Press 'Find scenes' first, so the program knows where every scene starts.")
+            return
+        key = SN.tkey(SN.scene_start(cuts, self.sc_now()))
+        sx = dict(self.cfg.get("scene_x") or {})
+        mk = SN.movie_key(self.movie)
+        d = dict(sx.get(mk) or {})
+        d[key] = float(v)
+        sx[mk] = d
+        self.cfg["scene_x"] = sx
+        if not self.cfg.get("scene_on") and "scene_on" in self.cfg_v:
+            self.cfg_v["scene_on"].set(True)          # moving a scene switches the feature on
+        self.cfg["scene_on"] = True
+        self.sc_refresh()
+        self.schedule_render()
+
+    def sc_reset_one(self):
+        import scenes as SN
+        if not self.movie:
+            return
+        key = SN.tkey(SN.scene_start(self.sc_cuts(), self.sc_now()))
+        sx = dict(self.cfg.get("scene_x") or {})
+        mk = SN.movie_key(self.movie)
+        d = dict(sx.get(mk) or {})
+        d.pop(key, None)
+        sx[mk] = d
+        self.cfg["scene_x"] = sx
+        self.sc_refresh()
+        self.schedule_render()
+
+    def sc_reset_all(self):
+        import scenes as SN
+        if not self.movie:
+            return
+        sx = dict(self.cfg.get("scene_x") or {})
+        sx.pop(SN.movie_key(self.movie), None)
+        self.cfg["scene_x"] = sx
+        self.sc_refresh()
+        self.schedule_render()
+
+    def sc_jump(self, step):
+        """Goes to the start of the previous / next scene."""
+        import scenes as SN
+        if not self.movie:
+            return
+        cuts = self.sc_cuts()
+        if not cuts:
+            if not self.sc_busy:
+                self.sc_find()
+            return
+        t = self.sc_now()
+        s0 = SN.scene_start(cuts, t)
+        if step < 0:
+            target = SN.scene_start(cuts, s0 - 0.05) if s0 > 0 else 0.0
+        else:
+            nxt = [c for c in cuts if c > t + 0.01]
+            if not nxt:
+                return
+            target = nxt[0]
+        target += 0.05
+        p = self.current_part()
+        if not (p["start"] <= target < p["end"]):
+            for i, q in enumerate(self.parts or []):
+                if q["start"] <= target < q["end"]:
+                    self.select_part(i)
+                    p = q
+                    break
+            else:
+                messagebox.showinfo("Scenes", "That scene is outside the parts.")
+                return
+        self.seek_to(target - p["start"])
+        self.sc_refresh()
 
     # ---------------- right: colour correction (live)
     def build_colour(self, tab):
@@ -2129,6 +2374,10 @@ class Studio(CaptionsMixin, ctk.CTkFrame):
         t_abs = min(max(0.0, part["start"] + self.t_rel), max(0.0, self.dur - 0.05))
         self.pos_lbl.configure(text=f"Position: {tstr(self.t_rel)}")
         self.token += 1
+        try:
+            self.sc_refresh()
+        except Exception:
+            pass
         self.renderer.submit(self.movie, t_abs,
                              self.still_settings(self.preview_settings(part, self.part_number(self.part_idx)), part),
                              self.token)

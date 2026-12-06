@@ -190,6 +190,18 @@ class AutoShortFrame(ctk.CTkFrame):
              "slower. Switch everything off and the shorts are exactly as before. Opening text can use {n} for the "
              "short number.")
 
+        head("SCENE CHANGES")
+        self.sc_trans = ctk.BooleanVar(value=False)
+        self.sc_pos = ctk.BooleanVar(value=False)
+        ctk.CTkCheckBox(f, text="Fade transition at scene changes (not on quick 2-3 s cuts, the sound is not touched)",
+                        variable=self.sc_trans, text_color=TEXT,
+                        command=lambda: setattr(self, "exporter", None)).pack(anchor="w", padx=8, pady=3)
+        ctk.CTkCheckBox(f, text="Every scene's own left-right position (set in Simple Edit > Speed & Effects)",
+                        variable=self.sc_pos, text_color=TEXT,
+                        command=lambda: setattr(self, "exporter", None)).pack(anchor="w", padx=8, pady=3)
+        note("Fade type, length and the shortest scene that gets a transition are set in Simple Edit > Speed & "
+             "Effects > SCENE CHANGES. A join of two pieces from different scenes counts as a scene change too.")
+
         head("LOOK OF THE SHORTS")
         note("Colour, Aspect & Crop, Overlay, Text and Export (quality, codec) settings come from the Simple Edit "
              "tab. Overlay and text times count from the start of each short. Use {n} with Auto-number in a text to "
@@ -205,7 +217,8 @@ class AutoShortFrame(ctk.CTkFrame):
                     minsil=float(self.minsil.get()), denoise=bool(self.denoise.get()),
                     min_piece=float(self.minpiece.get()), scan_picture=bool(self.scan_pic.get()),
                     tail=float(self.tail.get()), mincut=float(self.mincut.get()), vthr=float(self.vthr.get()),
-                    boost=self.boost_opts(True), smart_edit=self.smart_opts())
+                    boost=self.boost_opts(True), smart_edit=self.smart_opts(),
+                    scene_trans=bool(self.sc_trans.get()), scene_pos=bool(self.sc_pos.get()))
 
     # ---------------- AI smart edit (silence cut by meaning + AI captions), each part on / off
     def build_ai_edit(self, f, head, note):
@@ -336,6 +349,9 @@ class AutoShortFrame(ctk.CTkFrame):
         self.mincut.set(float(st.get("mincut", 500)))
         self.vthr.set(float(st.get("vthr", 0.45)))
         self.scan_pic.set(bool(st.get("scan_picture", True)))
+        self.sc_trans.set(bool(st.get("scene_trans", False)))
+        self.sc_pos.set(bool(st.get("scene_pos", False)))
+        self.exporter = None
         so = st.get("smart_edit") or {}
         import viral as V
         for k in ("smart", "ai_cut", "fillers", "captions"):
@@ -426,6 +442,10 @@ class AutoShortFrame(ctk.CTkFrame):
         todo = [d for d in self.plans if not d.get("exported") and not d.get("busy")]
         self.exp_all_btn.configure(state="normal" if todo and not self.exporting else "disabled")
 
+    def scene_flags(self):
+        """Auto Short's own on / off of the scene transition and the per-scene position."""
+        return dict(trans_on=bool(self.sc_trans.get()), scene_on=bool(self.sc_pos.get()))
+
     def make_exporter(self):
         """The settings of the shorts (Simple Edit look + Auto Short boost), to check and export planned shorts."""
         sm = self.simple
@@ -433,6 +453,7 @@ class AutoShortFrame(ctk.CTkFrame):
             return self.exporter
         sm.sync_export()
         s = E.sanitize(dict(sm.cfg))
+        s.update(self.scene_flags())
         cap = sm.cap_full()
         if cap:
             s["_captions"] = cap
@@ -624,6 +645,7 @@ class AutoShortFrame(ctk.CTkFrame):
         try:
             sm.sync_export()
             s = E.sanitize(dict(sm.cfg))
+            s.update(self.scene_flags())
         except ValueError as e:
             messagebox.showerror("Export", str(e))
             return

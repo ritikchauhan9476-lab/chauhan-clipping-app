@@ -1098,6 +1098,106 @@ def t_tv_screen():
     return f"{len(names)} setups; 3 exports (fill / fit / stretch, own photo) with the video in the screen; preview OK"
 
 
+def t_scenes():
+    """Scene changes: found once (cached), fade transition at long scene changes only (picture dips, sound untouched),
+    every scene's own left-right position (export, pieces, still preview), the switches in Simple Edit and Auto Short."""
+    import numpy as np
+    from PIL import Image
+    import app as A
+    import engine as E
+    import preview as P
+    import scenes as SN
+    mv = os.path.join(tmp, "scenes.mp4")
+    subprocess.run(["ffmpeg", "-v", "error", "-y", "-f", "lavfi", "-i", "testsrc2=s=640x360:r=25:d=6",
+                    "-f", "lavfi", "-i", "smptehdbars=s=640x360:r=25:d=5", "-f", "lavfi",
+                    "-i", "color=c=0x2050C0:s=640x360:r=25:d=1.5", "-f", "lavfi", "-i", "mandelbrot=s=640x360:r=25",
+                    "-f", "lavfi", "-i", "sine=f=440:d=17.5",
+                    "-filter_complex", "[0]setsar=1,format=yuv420p[a];[1]setsar=1,format=yuv420p[b];"
+                    "[2]setsar=1,format=yuv420p[c];[3]trim=0:5,setpts=PTS-STARTPTS,setsar=1,format=yuv420p[d];"
+                    "[a][b][c][d]concat=n=4:v=1:a=0[v]", "-map", "[v]", "-map", "4:a", "-t", "17.5",
+                    "-c:v", "libx264", "-preset", "veryfast", "-c:a", "aac", mv], check=True)
+    cuts = SN.ensure(mv, 0, 17.5, 0.30)
+    want = [6.0, 11.0, 12.5]
+    assert len(cuts) == 3 and all(abs(c - w) < 0.1 for c, w in zip(cuts, want)), cuts
+    assert SN.scanned(mv, 0, 17.5) and SN.known(mv, 0, 17.5) == cuts
+    # long scenes only: 6 | 5 | 1.5 | 5 -> only the change at 6 s gets a fade (11 and 12.5 touch the 1.5 s scene)
+    ch, segs = SN.clip_timeline(cuts, 0, 17.5)
+    assert SN.keep_long(ch, 17.5, 3.0) == [cuts[0]], ch
+    info = E.probe_info(mv)
+    cpu = [c for c in E.CODECS if "CPU" in c][0]
+    s = E.sanitize({"codec": cpu, "rate_mode": E.RATE_MODES[0], "bitrate": 2000, "trans_on": True,
+                    "trans_sec": 0.8, "src_aspect": "9:16", "aspect": "9:16", "scene_on": True,
+                    "scene_x": {SN.movie_key(mv): {SN.tkey(cuts[0]): 0.0, SN.tkey(cuts[2]): 100.0}}})
+    out = os.path.join(tmp, "scenes_out.mp4")
+    assert E.Runner(s, print, None, None).cut(mv, 0, 17.5, out, info, None, s)
+    assert abs(_dur(out) - 17.5) < 0.2, _dur(out)
+
+    def frame(path, t):
+        png = os.path.join(tmp, "sc.png")
+        subprocess.run(["ffmpeg", "-v", "error", "-y", "-ss", f"{t:.2f}", "-i", path, "-frames:v", "1", png], check=True)
+        return np.asarray(Image.open(png).convert("L"), dtype=np.float32)
+    assert frame(out, cuts[0]).mean() < 25, "no fade at the scene change"
+    assert frame(out, 3.0).mean() > 60 and frame(out, cuts[1] + 0.02).mean() > 40, "fade where there is none"
+    # positions: scene 2 (smpte bars) left, scene 4 right, scene 1 centre
+    src = os.path.join(tmp, "scs.png")
+    for t, xp in ((3.0, 50), (8.0, 0), (14.0, 100)):
+        subprocess.run(["ffmpeg", "-v", "error", "-y", "-ss", f"{t:.2f}", "-i", mv, "-frames:v", "1", src], check=True)
+        im = Image.open(src).convert("L")
+        w = 202
+        x = int((640 - w) * xp / 100) // 2 * 2
+        ref = np.asarray(im.crop((x, 0, x + w, 360)).resize((w, 360)), dtype=np.float32)
+        got = frame(out, t)
+        got = np.asarray(Image.fromarray(got.astype(np.uint8)).resize((w, 360)), dtype=np.float32)
+        assert abs(ref - got).mean() < 12, ("scene position", t, abs(ref - got).mean())
+    # pieces (Auto Short): a join of two scenes counts, a quick cut does not; the sound has the same length
+    pcs = [(1.0, 4.0), (7.0, 3.5), (13.0, 4.0)]
+    ch, segs = SN.clip_timeline(cuts, 0, 11.5, pcs)
+    assert ch == [4.0, 7.5], ch
+    s2 = dict(s, scene_on=False)
+    out2 = os.path.join(tmp, "scenes_pieces.mp4")
+    assert E.Runner(s2, print, None, None).cut(mv, 1.0, 11.5, out2, info, None, s2, pieces=pcs)
+    assert frame(out2, 4.0).mean() < 25 and frame(out2, 2.0).mean() > 60
+    # transitions off = no dip
+    s3 = dict(s, trans_on=False, scene_on=False)
+    cmd, _ = E.build_command(mv, 0, 17.5, out, s3, info)
+    assert "eq=eval=frame" not in " ".join(cmd)
+    # still preview follows the scene position
+    img = P.compose(mv, 8.0, s, info)
+    img_c = P.compose(mv, 8.0, dict(s, scene_on=False), info)
+    assert np.abs(np.asarray(img, np.float32) - np.asarray(img_c, np.float32)).mean() > 5, "preview ignores position"
+    # window: switches, scene buttons, project keeps the positions; Auto Short switches
+    w = A.App()
+    w.update()
+    st = w.simple
+    st.load_movie(mv)
+    st.cfg_v["trans_on"].set(True)
+    assert _pump(w, 60, lambda: not st.sc_busy), "scene search did not finish"
+    st.seek_to(8.0)
+    st.sc_refresh()
+    assert "Scene 2" in st.sc_lbl.cget("text"), st.sc_lbl.cget("text")
+    st.sc_x.set(10)
+    st.sc_set_x(10)
+    assert st.cfg["scene_on"] and SN.positions(st.cfg, mv).get(SN.tkey(cuts[0])) == 10.0
+    st.sc_jump(1)
+    assert "Scene 3" in st.sc_lbl.cget("text"), st.sc_lbl.cget("text")
+    state = st.get_state()
+    assert state["cfg"]["trans_on"] and state["cfg"]["scene_x"]
+    import project as PRJ
+    pf = os.path.join(tmp, "scenes.ccproj")
+    PRJ.save(pf, w.collect_state())
+    assert PRJ.load(pf)
+    st.sc_reset_all()
+    assert not SN.positions(st.cfg, mv)
+    st._restore_settings(state)
+    assert SN.positions(st.cfg, mv).get(SN.tkey(cuts[0])) == 10.0
+    au = getattr(w, "auto", None) or getattr(w, "auto_short", None)
+    if au is not None:
+        au.sc_trans.set(True)
+        assert au.scene_flags()["trans_on"] and au.get_state()["scene_trans"]
+    w.destroy()
+    return f"cuts at {', '.join(f'{c:.2f}' for c in cuts)} s; fade only on long scenes; per-scene position OK"
+
+
 def t_youtube():
     """yt-dlp + deno are in the folder. A real YouTube download is tried; YouTube often blocks cloud machines, so a
     refusal there is only reported."""
@@ -1220,6 +1320,7 @@ step("CC presets (HDR CC, LUT, before / after)", t_cc_presets)
 step("Preview quality (Full / 1/2 / 1/4 / 1/8)", t_preview_quality)
 step("Auto Short AI smart edit (cut by words, AI captions)", t_smart_edit)
 step("TV screen setup (video inside a green screen photo)", t_tv_screen)
+step("Scene changes: fade transition + per-scene position", t_scenes)
 step("YouTube link download (yt-dlp + deno)", t_youtube)
 step("silence cut, one part at a time (AI Clipping)", t_silence_per_part)
 step("plain parts export (nothing removed)", t_plain_export)

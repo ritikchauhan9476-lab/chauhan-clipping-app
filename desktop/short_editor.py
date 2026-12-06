@@ -55,6 +55,16 @@ class ShortEditor(ctk.CTkToplevel):
         import queue
         self.rq = queue.Queue()          # still pictures from the render thread (tkinter only in this thread)
         self.renderer = P.Renderer(lambda img, tok, err: self.rq.put((img, tok, err)))
+        try:                             # scene changes (fade / per-scene position): found in the background for Play
+            S0 = job.runner.s
+            if S0.get("trans_on") or S0.get("scene_on"):
+                import scenes as SN
+                import threading as _th
+                lo = max(0.0, min(a for a, _ in short["pieces"]) - 60)
+                hi = min(self.info["duration"], max(a + d for a, d in short["pieces"]) + 60)
+                _th.Thread(target=SN.ensure, args=(movie, lo, hi, SN.threshold(S0)), daemon=True).start()
+        except Exception:
+            pass
         self.wave_ready = False
         self.env = None                  # sound wave of the movie strip
         self.env_span = None

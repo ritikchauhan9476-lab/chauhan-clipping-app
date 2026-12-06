@@ -69,10 +69,12 @@ def key_alpha(arr, s):
     return np.clip((d - sim) / bl, 0, 1)
 
 
-def cover(img, W, H):
+def cover(img, W, H, xpct=None):
     k = max(W / img.width, H / img.height)
     im = img.resize((max(W, round(img.width * k)), max(H, round(img.height * k))), Image.BILINEAR)
     x, y = (im.width - W) // 2, (im.height - H) // 2
+    if xpct is not None:
+        x = int((im.width - W) * min(100.0, max(0.0, float(xpct))) / 100)
     return im.crop((x, y, x + W, y + H))
 
 
@@ -128,7 +130,7 @@ def fit(img, W, H, s):
     if abs(W / H - iw / ih) < 0.01 and pct >= 99.5:
         return img.resize((W, H), Image.BILINEAR)
     if crop_mode:
-        return cover(img, W, H)
+        return cover(img, W, H, s.get("_cover_x"))
     k = min(W / iw, H / ih) * pct / 100.0
     fw, fh = max(1, min(W, round(iw * k))), max(1, min(H, round(ih * k)))
     fg = img.resize((fw, fh), Image.BILINEAR)
@@ -333,6 +335,16 @@ def compose(movie, t, s, info, short=SHORT):
     if s["chroma_on"]:
         src = chroma_comp(src, background(s, src.size, t), s)
     src = effects_img(apply_color(src, s), s)
+    try:                                        # this scene's own left-right position (Scenes tab)
+        import scenes as SN
+        sx = SN.x_at(s, movie, t)
+    except Exception:
+        sx = None
+    if sx is not None:
+        w0 = src.width
+        s = dict(s, crop_x=sx)
+        if E.source_crop_box(s, src.width, src.height)[2] >= w0:
+            s["_cover_x"] = sx                  # no room in the movie crop: the frame crop moves instead
     src = source_crop_img(src, s)
     W, H = out_size(s, *src.size, short=short)
     import tvscreen as TV
