@@ -1,5 +1,5 @@
 """Viral Clipper - engine: ffmpeg edit pipeline + AI clip finder + Simple part-by-part editor."""
-import os, re, sys, json, math, shutil, subprocess, csv, site, tempfile, threading
+import os, re, sys, json, math, shutil, subprocess, csv, site, tempfile, threading, time
 import numpy as np
 import scoring as SC
 import colour as CL
@@ -28,6 +28,10 @@ BITRATES = ["2000", "4000", "6000", "8000", "12000", "16000", "20000", "25000", 
             "60000", "80000", "100000", "150000"]
 MAX_BITRATE = 150000
 RATE_MODES = ["Exact bitrate (use my number)", "Quality (bitrate is only a limit)"]
+# export speed: how hard the encoder works. Fast = 3x faster on the CPU, the same bitrate / quality number.
+ENC_SPEEDS = ["Fast (recommended)", "Balanced", "Best detail (slow)"]
+# what the GPU can do on this computer (checked once, then remembered while the program runs)
+_HW = {"decode_bad": False, "nvenc": {}}
 # one-click export settings (Export tab > Quick preset)
 EXPORT_PRESETS = {
     "CapCut max (1080p, 60 fps, 50 Mbps)": dict(resolution="1080p", fps="60", quality="High",
@@ -98,11 +102,11 @@ DEFAULTS = dict(
     music_loop=True,
     # export
     codec="H.264 (NVIDIA GPU - fast)", quality="High", bitrate=20000, audio_bitrate="192k",
-    rate_mode="Exact bitrate (use my number)",
+    rate_mode="Exact bitrate (use my number)", enc_speed="Fast (recommended)",
     fade_sec=0.15,
 )
 CHOICES = {"rotate": ROTATIONS, "src_aspect": ASPECTS, "aspect": ASPECTS, "fit_mode": FIT_MODES, "resolution": RES, "fps": FPS,
-           "codec": CODECS, "rate_mode": RATE_MODES, "audio_bitrate": ABR, "focus": FOCUS, "language": LANGS,
+           "codec": CODECS, "rate_mode": RATE_MODES, "enc_speed": ENC_SPEEDS, "audio_bitrate": ABR, "focus": FOCUS, "language": LANGS,
            "whisper_model": WHISPER, "music_mode": MUSIC_MODES, "chroma_bg_type": BG_TYPES}
 
 
@@ -601,7 +605,14 @@ def encoder_args(s, codec=None):
     rate_mode 'Quality': constant quality (CRF / CQ); the bitrate is only an upper limit, so simple scenes
     end up far below it."""
     codec = codec or s["codec"]
-    q = QUALITY.get(s.get("quality", "High"), QUALITY["High"])
+    q = dict(QUALITY.get(s.get("quality", "High"), QUALITY["High"]))
+    sp = ENC_SPEEDS.index(s["enc_speed"]) if s.get("enc_speed") in ENC_SPEEDS else 0
+    if sp == 0:                      # Fast: same quality number, the encoder spends far less time per frame
+        q.update(x264="veryfast", x265="superfast", nv="p4")
+    elif sp == 1:
+        q.update(x264="faster", x265="veryfast", nv="p5")
+    else:
+        q["x265"] = q["x264"]
     br = int(min(MAX_BITRATE, max(500, int(float(s["bitrate"])))))
     exact = str(s.get("rate_mode", RATE_MODES[0])).startswith("Exact")
     cap = ["-maxrate", f"{br}k", "-bufsize", f"{br * 2}k"]
@@ -619,7 +630,7 @@ def encoder_args(s, codec=None):
             (["-tag:v", "hvc1"] if h265 else ["-profile:v", "high"])
     elif "265" in codec:
         rc = abr if exact else ["-crf", str(q["crf"] + 2)] + cap
-        v = ["-c:v", "libx265", "-preset", q["x264"]] + rc + ["-tag:v", "hvc1"]
+        v = ["-c:v", "libx265", "-preset", q["x265"]] + rc + ["-tag:v", "hvc1"]
     else:
         if exact:       # constant bitrate with filler, so even simple scenes really reach the number
             rc = ["-b:v", f"{br}k", "-minrate", f"{br}k", "-maxrate", f"{br}k", "-bufsize", f"{br * 2}k",
@@ -630,6 +641,24 @@ def encoder_args(s, codec=None):
     if str(s["fps"]) != "Original":
         v += ["-r", str(s["fps"])]
     return v + ["-c:a", "aac", "-b:a", s["audio_bitrate"], "-ac", "2"]
+
+
+def nvenc_works(codec):
+    """True when the NVIDIA encoder of this codec works on this computer (a 0.2 s test, done once)."""
+    enc = "hevc_nvenc" if "265" in codec else "h264_nvenc"
+    if enc not in _HW["nvenc"]:
+        try:
+            r = subprocess.run(["ffmpeg", "-nostdin", "-v", "error", "-f", "lavfi", "-i",
+                                "color=c=black:s=640x360:r=30:d=0.2", "-c:v", enc, "-f", "null", "-"],
+                               capture_output=True, timeout=25, creationflags=NOWIN)
+            _HW["nvenc"][enc] = r.returncode == 0
+        except Exception:
+            _HW["nvenc"][enc] = False
+    return _HW["nvenc"][enc]
+
+
+def cpu_codec(codec):
+    return "H.265 (CPU - slow)" if "265" in codec else "H.264 (CPU)"
 
 
 def _layer_key(item):
@@ -685,29 +714,61 @@ def zoom_expr(toggles, pct):
     return f"1+{amt:.3f}*mod({'+'.join(f'gte(t,{t:.3f})' for t in toggles)},2)"
 
 
-def pieces_graph(pieces, base, fr, has_audio, fade=0.02):
+def piece_groups(pieces, gap=12.0, most=6):
+    """Pieces far apart in the movie are read from their own input (a fast jump), so the minutes between them are
+    not decoded for nothing. Returns [(base, length, [piece indexes])], at most `most` groups."""
+    order = sorted(range(len(pieces)), key=lambda i: pieces[i][0])
+    groups = []
+    for i in order:
+        a, d = pieces[i]
+        if groups and a - groups[-1][1] <= gap:
+            groups[-1][1] = max(groups[-1][1], a + d)
+            groups[-1][2].append(i)
+        else:
+            groups.append([a, a + d, [i]])
+    while len(groups) > most:       # join the two closest neighbours
+        k = min(range(len(groups) - 1), key=lambda j: groups[j + 1][0] - groups[j][1])
+        groups[k][1] = max(groups[k][1], groups[k + 1][1])
+        groups[k][2] += groups[k + 1][2]
+        del groups[k + 1]
+    return [(max(0.0, a), b - max(0.0, a) + 0.3, sorted(ix)) for a, b, ix in groups]
+
+
+def pieces_graph(pieces, base, fr, has_audio, fade=0.02, groups=None):
     """Filter lines that keep only `pieces` ([(abs_start, length), ...]) of the input and join them.
     Picture and sound are cut and joined in the SAME concat filter, so they can never drift apart.
-    `base` is the movie time the input was seeked to. Returns (lines, video_label, audio_label, total_seconds)."""
+    `base` is the movie time the input was seeked to. groups (piece_groups): input k starts at groups[k] base and
+    holds those pieces. Returns (lines, video_label, audio_label, total_seconds)."""
     n = len(pieces)
+    if not groups:
+        groups = [(base, 0.0, list(range(n)))]
+    owner = {}
+    for k, (b0, _, ix) in enumerate(groups):
+        for i in ix:
+            owner[i] = (k, b0)
     rel = []
-    for a, d in pieces:
-        s = round((a - base) * fr) / fr
-        e = round((a - base + d) * fr) / fr
+    for i, (a, d) in enumerate(pieces):
+        base_i = owner[i][1]
+        s = round((a - base_i) * fr) / fr
+        e = round((a - base_i + d) * fr) / fr
         if e - s < 1.0 / fr:
             e = s + 1.0 / fr
         rel.append((max(0.0, s), max(0.0, s) + (e - s)))
     fl = []
-    if n == 1:
-        vsrc = ["[0:v:0]"]
-        if has_audio:
-            fl.append("[0:a:0]aformat=sample_rates=48000:channel_layouts=stereo[as0]")
-    else:
-        fl.append(f"[0:v:0]split={n}" + "".join(f"[vs{i}]" for i in range(n)))
-        vsrc = [f"[vs{i}]" for i in range(n)]
-        if has_audio:
-            fl.append("[0:a:0]aformat=sample_rates=48000:channel_layouts=stereo,"
-                      f"asplit={n}" + "".join(f"[as{i}]" for i in range(n)))
+    vsrc, asrc = [None] * n, [None] * n
+    for k, (_, _, ix) in enumerate(groups):
+        m = len(ix)
+        if m == 1:
+            vsrc[ix[0]] = f"[{k}:v:0]"
+            if has_audio:
+                fl.append(f"[{k}:a:0]aformat=sample_rates=48000:channel_layouts=stereo[as{ix[0]}]")
+        else:
+            fl.append(f"[{k}:v:0]split={m}" + "".join(f"[vs{i}]" for i in ix))
+            for i in ix:
+                vsrc[i] = f"[vs{i}]"
+            if has_audio:
+                fl.append(f"[{k}:a:0]aformat=sample_rates=48000:channel_layouts=stereo,"
+                          f"asplit={m}" + "".join(f"[as{i}]" for i in ix))
     joined = ""
     total = 0.0
     for i, (s, e) in enumerate(rel):
@@ -1046,14 +1107,24 @@ def build_command(movie, start, dur, out, s, info, crop=None, codec=None, previe
     if pieces:
         pieces = [(float(a), float(d)) for a, d in pieces if float(d) > 0.02]
         ss_base = max(0.0, min(a for a, _ in pieces))       # pieces may be in any order (edited shorts)
+        # far apart pieces: one fast-seeking input each (the player keeps one input: its sound command needs it)
+        p_groups = None if live else piece_groups(pieces)
+        if p_groups and len(p_groups) > 1:
+            ss_base = p_groups[0][0]
+        else:
+            p_groups = None
         gl, vin, ain, total = pieces_graph(pieces, ss_base, frame_rate(info), info["has_audio"] and not live,
-                                           float(s.get("_joint_fade", 0.02)))
+                                           float(s.get("_joint_fade", 0.02)), p_groups)
         if live and info["has_audio"]:
             ain = "[acat]"          # the sound is joined in the player's own sound command (below)
         fl.extend(gl)
         start, dur = 0.0, total
         read_len = max(a + d for a, d in pieces) - ss_base + 0.3
-    st = dict(idx=1, n=0, cur="[v0]")
+        if p_groups:
+            read_len = p_groups[0][1]
+    else:
+        p_groups = None
+    st = dict(idx=len(p_groups) if p_groups else 1, n=0, cur="[v0]")
     fps = info["fps"]
     # scene changes: fade transitions + every scene's own left-right position (only scenes already found are used;
     # Runner.cut finds them before an export, the player uses what was found)
@@ -1414,10 +1485,13 @@ def build_command(movie, start, dur, out, s, info, crop=None, codec=None, previe
 
     # GPU decoding: when playing, and for exports with the NVIDIA encoder (frames come back to the CPU filters);
     # if it fails, Runner.cut runs the same again without it
-    hw = bool(live) or ("NVIDIA" in str(codec or s.get("codec", "")) and not s.get("_no_hw") and not s.get("_fast"))
+    hw = bool(live) or ("NVIDIA" in str(codec or s.get("codec", "")) and not s.get("_no_hw") and not s.get("_fast")
+                        and not _HW["decode_bad"])
     if ss_base is not None:
         cmd = ["ffmpeg", "-nostdin", "-y", "-v", "error"] + (["-hwaccel", "auto"] if hw else []) + \
               ["-ss", f"{ss_base:.3f}", "-t", f"{read_len:.3f}", "-i", movie]
+        for g0, gl_, _ in (p_groups or [])[1:]:
+            cmd += (["-hwaccel", "auto"] if hw else []) + ["-ss", f"{g0:.3f}", "-t", f"{gl_:.3f}", "-i", movie]
     else:
         cmd = ["ffmpeg", "-nostdin", "-y", "-v", "error"] + (["-hwaccel", "auto"] if hw else []) + \
               ["-ss", f"{start:.2f}", "-t", f"{dur:.2f}", "-i", movie]
@@ -1485,6 +1559,15 @@ class Runner:
             if self.stop_flag:
                 return False
 
+        codec0 = S["codec"]
+        if "NVIDIA" in codec0 and not S.get("_fast") and not nvenc_works(codec0):
+            if not _HW.get("warned"):
+                _HW["warned"] = True
+                self.log("The NVIDIA GPU encoder does not work on this computer (update the NVIDIA driver from "
+                         "nvidia.com). Using the fast CPU encoder for every part instead of trying the GPU each time.")
+            codec0 = cpu_codec(codec0)
+        t_start = time.time()
+
         def run(codec):
             cmd, tmp = build_command(movie, start, dur, out, S, info, crop, codec, pieces=pieces)
             try:
@@ -1495,16 +1578,26 @@ class Runner:
                 for t in tmp:
                     try: os.remove(t)
                     except OSError: pass
-        ok, err = run(S["codec"])
-        if not ok and not self.stop_flag and "NVIDIA" in S["codec"]:
-            self.log("GPU decoding / encoding failed, trying again without GPU decoding ...")
+        ok, err = run(codec0)
+        if not ok and not self.stop_flag and "NVIDIA" in codec0 and not _HW["decode_bad"]:
+            self.log("GPU decoding failed, trying again without GPU decoding ...")
             S = dict(S, _no_hw=True)
-            ok, err = run(S["codec"])
-        if not ok and not self.stop_flag and "NVIDIA" in S["codec"]:
-            self.log("GPU encoder failed, retrying with CPU encoder (libx264)...")
-            ok, err = run("H.264 (CPU)")
+            ok, err = run(codec0)
+            if ok:
+                _HW["decode_bad"] = True        # remembered: the next parts skip GPU decoding at once
+        if not ok and not self.stop_flag and "NVIDIA" in codec0:
+            self.log("GPU encoder failed, using the CPU encoder ...")
+            ok, err = run(cpu_codec(codec0))
+            if ok:
+                _HW["nvenc"]["hevc_nvenc" if "265" in codec0 else "h264_nvenc"] = False
         if not ok and not self.stop_flag:
             self.log("ffmpeg error: " + err[-600:])
+        if ok:
+            el = time.time() - t_start
+            L = sum(float(d) for _, d in pieces) if pieces else float(dur)
+            if L > 0 and el > 0:
+                self.log(f"  done in {el:.0f} s ({L / el:.1f}x real time, "
+                         f"{'GPU' if 'NVIDIA' in codec0 else 'CPU'} encoder)")
         return ok
 
     @staticmethod

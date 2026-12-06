@@ -22,7 +22,7 @@ from captions_ui import CaptionsMixin
 from widgets import (NEON, NEON_D, NEON_H, BLACK, PANEL, FIELD, GREY, TEXT, EDGE, DANGER, DANGER_H,
                      QUIET, QUIET_H, IMG_VID, NumField, Form, FontPicker, conv, open_path, hex_to_rgb)
 
-ENCODE_KEYS = ("resolution", "fps", "codec", "quality", "rate_mode", "bitrate", "audio_bitrate")
+ENCODE_KEYS = ("resolution", "fps", "codec", "quality", "rate_mode", "bitrate", "audio_bitrate", "enc_speed")
 
 
 def play_file(path):
@@ -1069,11 +1069,14 @@ class Studio(CaptionsMixin, ctk.CTkFrame):
         fm.menu("Resolution (short side)", "resolution", E.RES)
         fm.menu("Frame rate", "fps", E.FPS)
         fm.menu("Codec", "codec", E.CODECS)
+        fm.menu("Export speed", "enc_speed", E.ENC_SPEEDS)
         fm.menu("Quality (encoder speed / detail)", "quality", list(E.QUALITY))
         fm.menu("Bitrate mode", "rate_mode", E.RATE_MODES)
         fm.combo("Bitrate (kbps)", "bitrate", E.BITRATES)
         fm.menu("Audio bitrate", "audio_bitrate", E.ABR)
         fm.menu("Parts at the same time (faster)", "parallel", ["1", "2", "3", "4"])
+        fm.note("Export speed 'Fast' is about 3x faster with the CPU codec (and faster with the GPU) - the bitrate "
+                "and quality number stay the same; 'Best detail' is the old slow way. ")
         fm.note("Parts at the same time: 2 = two parts are exported together (much faster with the NVIDIA codec; "
                 "use 1 on a weak computer). Exact bitrate: the file gets the bitrate you type (50000 kbps = 50 Mbps) - this is what the file's "
                 "Properties > Details shows. The file size is bitrate x length. Quality mode: constant quality, the "
